@@ -94,17 +94,31 @@ def spoken_seconds(segments):
     return sum(max(0.0, segment["end"] - segment["start"]) for segment in segments)
 
 
-def run_whisper(model, audio_file, max_seconds, hotwords, initial_prompt, loose=False):
+def drop_repeats(segments, most=2):
+    """Without a voice detector Whisper repeats one line over music; keep at most `most` equal lines in a row."""
+    kept, run = [], 0
+    for segment in segments:
+        same = bool(kept) and segment["source_text"] == kept[-1]["source_text"]
+        run = run + 1 if same else 1
+        if run <= most:
+            kept.append(segment)
+    return kept
+
+
+def run_whisper(model, audio_file, max_seconds, hotwords, initial_prompt, loose=False, vad=True):
     """(segments, audio duration) of one Whisper pass; `loose` keeps quiet or music-backed speech
-    that the default voice detector drops and stops one wrong sentence from carrying into the next."""
+    that the default voice detector drops and stops one wrong sentence from carrying into the next;
+    `vad=False` switches the voice detector off (last resort: Whisper then also writes lines over music)."""
     options = {}
-    if loose:
-        options = {"vad_parameters": LOOSE_VAD, "condition_on_previous_text": False}
+    if loose or not vad:
+        options["condition_on_previous_text"] = False
+    if loose and vad:
+        options["vad_parameters"] = LOOSE_VAD
     segments, info = model.transcribe(
         str(audio_file),
         language="zh",
         beam_size=5,
-        vad_filter=True,
+        vad_filter=vad,
         hotwords=hotwords,
         # The title tells Whisper the topic's words (names, terms) before it hears them.
         initial_prompt=initial_prompt,
@@ -122,7 +136,7 @@ def run_whisper(model, audio_file, max_seconds, hotwords, initial_prompt, loose=
     duration = getattr(info, "duration", None)
     if max_seconds is not None and duration:
         duration = min(duration, max_seconds)
-    return result, duration
+    return (result if vad else drop_repeats(result)), duration
 
 
 def transcribe_audio(audio_file, max_seconds, hotwords=None, initial_prompt=None):
@@ -137,17 +151,21 @@ def transcribe_audio(audio_file, max_seconds, hotwords=None, initial_prompt=None
 
     result, duration = run_whisper(model, audio_file, max_seconds, hotwords, initial_prompt)
     gaps = coverage_gaps(result, duration)
-    if gaps:
+    for name, options in (("a looser voice detector", {"loose": True}), ("the voice detector off", {"vad": False})):
+        if not gaps:
+            break
         print("Warning: no speech found in " + ", ".join(f"{a:.0f}s-{b:.0f}s" for a, b in gaps)
-              + ". Transcribing again with a looser voice detector...", flush=True)
-        again, duration_again = run_whisper(model, audio_file, max_seconds, hotwords, initial_prompt, loose=True)
+              + f". Transcribing again with {name}...", flush=True)
+        again, duration_again = run_whisper(model, audio_file, max_seconds, hotwords, initial_prompt, **options)
         gaps_again = coverage_gaps(again, duration_again or duration)
+        print(f"That pass: {len(again)} segments, {spoken_seconds(again):.0f}s of speech "
+              f"(before: {len(result)} segments, {spoken_seconds(result):.0f}s).", flush=True)
         if spoken_seconds(again) > spoken_seconds(result) or len(gaps_again) < len(gaps):
             result, gaps = again, gaps_again
-            print(f"The looser pass found more speech ({len(result)} segments).", flush=True)
-        if gaps:
-            print("Warning: still no speech in " + ", ".join(f"{a:.0f}s-{b:.0f}s" for a, b in gaps)
-                  + " (music or silence?); those parts stay silent in the dub.", flush=True)
+            print("Keeping this pass.", flush=True)
+    if gaps:
+        print("Warning: still no speech in " + ", ".join(f"{a:.0f}s-{b:.0f}s" for a, b in gaps)
+              + " (music or silence?); those parts stay silent in the dub.", flush=True)
 
     elapsed = time.perf_counter() - start_time
 
@@ -1009,6 +1027,10 @@ def run_local_checks():
     assert duration == 100.0 and len(first) == 2 and "vad_parameters" not in fake.calls[0]
     second, _ = run_whisper(fake, Path("a.wav"), None, None, None, loose=True)
     assert len(second) == 3 and fake.calls[1]["condition_on_previous_text"] is False
+    third, _ = run_whisper(fake, Path("a.wav"), None, None, None, vad=False)
+    assert fake.calls[2]["vad_filter"] is False and fake.calls[2]["condition_on_previous_text"] is False
+    lines = [{"source_text": text} for text in ("a", "a", "a", "a", "b", "a")]
+    assert [item["source_text"] for item in drop_repeats(lines)] == ["a", "a", "b", "a"]
     assert run_whisper(fake, Path("a.wav"), 50, None, None)[1] == 50.0  # --max-seconds shortens the audio too
     fenced = '<think>x</think>Here you go:\n```json\n[{"start": 0, "end": 1, "text": "Chào",},]\n```'
     assert extract_json_list(fenced) == [{"start": 0, "end": 1, "text": "Chào"}]
