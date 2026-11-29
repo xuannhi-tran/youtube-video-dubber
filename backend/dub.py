@@ -603,7 +603,10 @@ def main():
     redo = stage_to_redo(args, state["done"], (job / "dub_output" / "dub_timeline.json").is_file())
     if redo:
         state["done"] = forget_from(state["done"], redo)
-    state["mux_options"] = apply_mux_options(args, state.get("mux_options"))  # after stage_to_redo: reuse is no change
+    saved_options = state.get("mux_options")
+    if saved_options is None and (job / "dub_output" / "dub_subs.ass").is_file():
+        saved_options = {"subs": True}  # a video made before options were saved: its subtitle file shows it had them
+    state["mux_options"] = apply_mux_options(args, saved_options)  # after stage_to_redo: reuse is no change
     missing = stage_for_missing_files(job, state["done"])
     if missing:
         print(f"Files from an earlier CLEANUP are missing: redoing the {missing} stage "
