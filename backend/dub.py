@@ -179,6 +179,27 @@ def run_local_checks():
     if saved_voice is not None:
         os.environ["TTS_VOICE_FEMALE"] = saved_voice
     with tempfile.TemporaryDirectory() as folder:
+        job = Path(folder)
+        fresh = lambda **given: argparse.Namespace(**{**quiet, "no_subs": False, **given})
+        assert remember_mux_options(job, fresh()) == {"subs": False}           # new job, no subtitle file
+        first = fresh(subs=True, original_volume=0.0)
+        remember_mux_options(job, first)
+        again = fresh(redo="transcribe")                                       # the "Dịch lại" button
+        remember_mux_options(job, again)
+        assert again.subs is True and again.original_volume == 0.0 and mux_subs_args(again) == ["--subs"]
+        louder = fresh(original_volume=0.1)
+        remember_mux_options(job, louder)
+        assert louder.subs is True and louder.original_volume == 0.1
+        off = fresh(no_subs=True)
+        remember_mux_options(job, off)
+        assert off.subs is False and remember_mux_options(job, fresh())["subs"] is False
+        (job / MUX_OPTIONS_FILE).unlink()
+        (job / "dub_output").mkdir()
+        (job / "dub_output" / "dub_subs.ass").write_text("x")
+        older = fresh()
+        remember_mux_options(job, older)                                       # job from before this file
+        assert older.subs is True
+    with tempfile.TemporaryDirectory() as folder:
         info = save_video_info(Path(folder), {"id": "a", "title": "标题", "channel": "c"}, "female")
         assert info["speaker"] == "female" and info["title"] == "标题"
         assert save_video_info(Path(folder), {"id": "a", "title": "标题"}, None)["speaker"] == "female"  # kept
@@ -429,6 +450,32 @@ def mux_subs_args(args):
     return result
 
 
+MUX_OPTIONS_FILE = "mux_options.json"
+MUX_OPTIONS = ("subs", "sub_font", "sub_font_size", "sub_bar", "original_volume")
+
+
+def remember_mux_options(job, args):
+    """Fill the subtitle and volume options this run did not set from the job's earlier runs, and save
+    them: a later run (the page's "Dịch lại" button, a retry) then makes the video the same way.
+    Jobs from before the options were saved count as subtitled when their dub_subs.ass exists."""
+    saved = read_json_file(job / MUX_OPTIONS_FILE)
+    if not isinstance(saved, dict):
+        saved = {"subs": (job / "dub_output" / "dub_subs.ass").is_file()}
+    if args.no_subs:
+        saved["subs"] = False
+    for name in MUX_OPTIONS:
+        value = getattr(args, name)
+        if value is not None and value is not False:
+            saved[name] = value
+        elif name in saved and not (name == "subs" and args.no_subs):
+            setattr(args, name, saved[name])
+    path = job / MUX_OPTIONS_FILE
+    temporary_file = path.with_suffix(".json.tmp")
+    temporary_file.write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
+    replace_file(temporary_file, path)
+    return saved
+
+
 def stage_to_redo(args, done, has_timeline):
     """Which stage to rewind to, or None. --redo wins; --subs/--original-volume only redo mux."""
     if args.redo:
@@ -511,6 +558,9 @@ def parse_args():
     parser.add_argument("--subs", action="store_true",
                         help="burn Vietnamese subtitles into a black bar added below the video (the original "
                              "Chinese text stays visible); on a finished job only the last stage is redone")
+    parser.add_argument("--no-subs", action="store_true",
+                        help="make the video without subtitles again (subtitles and volume chosen once are "
+                             "otherwise kept for every later run of the same video)")
     parser.add_argument("--sub-font", default=None,
                         help="font with Vietnamese diacritics (default: SUB_FONT in .env, else Arial)")
     parser.add_argument("--sub-font-size", type=int, default=None,
@@ -564,6 +614,13 @@ def main():
 
     state = load_state(job, args.max_seconds)
     redo = stage_to_redo(args, state["done"], (job / "dub_output" / "dub_timeline.json").is_file())
+    if args.no_subs and not redo:
+        redo = "mux"
+    # After stage_to_redo: options taken from earlier runs must not redo a finished video by themselves.
+    remembered = remember_mux_options(job, args)
+    if remembered.get("subs") or remembered.get("original_volume") is not None:
+        print("Video options for this job: " + ", ".join(
+            f"{name}={value}" for name, value in remembered.items() if value is not None))
     if redo:
         state["done"] = forget_from(state["done"], redo)
     missing = stage_for_missing_files(job, state["done"])

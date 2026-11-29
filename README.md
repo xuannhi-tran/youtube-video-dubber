@@ -167,7 +167,7 @@ The video gets a black bar added **below** the picture, so the original (Chinese
 - On a finished job `--subs` only redoes the last stage. A job made before this option has no `dub_timeline.json`, so the assemble stage is redone too (quick, no LLM or voice).
 - Without `--sub-bar` / `--sub-font-size` the sizes are automatic: the bar is about 17% of the video height and the text fits two lines. Vertical (TikTok) videos get a width-limited font size so lines still fit.
 - The font must be installed and contain Vietnamese diacritics. The default is Arial (fine on Windows and macOS); if the letters look wrong, set another font.
-- Run again without `--subs` and `--redo mux` to get the plain video back.
+- The job remembers `--subs`, the subtitle sizes and `--original-volume` (`mux_options.json` in its folder), so later runs of the same video, such as the page's "Dịch lại" button, make it the same way. Run it with `--no-subs` to get the plain video back.
 
 ### Settings
 
