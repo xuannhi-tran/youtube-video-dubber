@@ -100,7 +100,32 @@ def reconcile_state(state, max_seconds):
     done = done_prefix(done)
     if state.get("max_seconds") != max_seconds:
         done = forget_from(done, "transcribe")
-    return {"version": STATE_VERSION, "done": done, "max_seconds": max_seconds}
+    result = {"version": STATE_VERSION, "done": done, "max_seconds": max_seconds}
+    if isinstance(state.get("mux_options"), dict):
+        result["mux_options"] = state["mux_options"]
+    return result
+
+
+# What a video was last made with (subtitles, original volume): "Dịch lại" and later runs reuse it.
+MUX_OPTIONS = ("subs", "original_volume", "sub_font", "sub_font_size", "sub_bar")
+
+
+def apply_mux_options(args, saved):
+    """Fill the mux options `args` leaves unset from `saved`; return what to remember now.
+
+    --subs / --no-subs, --original-volume and the font options given on the command line win and
+    are remembered; the others come from the video's earlier run.
+    """
+    saved = saved if isinstance(saved, dict) else {}
+    if args.no_subs:
+        args.subs = False
+    for name in MUX_OPTIONS:
+        if name == "subs":
+            if not args.subs and not args.no_subs and saved.get("subs") is True:
+                args.subs = True
+        elif getattr(args, name) is None and saved.get(name) is not None:
+            setattr(args, name, saved[name])
+    return {name: getattr(args, name) for name in MUX_OPTIONS if getattr(args, name) not in (None, False)}
 
 
 def missing_modules(available):
@@ -145,6 +170,16 @@ def run_local_checks():
     assert mux_subs_args(argparse.Namespace(**quiet)) == []
     loud = argparse.Namespace(**{**quiet, "subs": True, "sub_font": "Tahoma", "sub_bar": 120})
     assert mux_subs_args(loud) == ["--subs", "--sub-font", "Tahoma", "--sub-bar", 120]
+    # The options a video was made with come back on "Dịch lại" unless the command line says otherwise.
+    again = argparse.Namespace(**{**quiet, "no_subs": False})
+    kept = apply_mux_options(again, {"subs": True, "original_volume": 0.05, "sub_bar": 120})
+    assert again.subs and again.original_volume == 0.05 and again.sub_bar == 120 and kept["subs"] is True
+    changed = argparse.Namespace(**{**quiet, "no_subs": False, "original_volume": 0.1})
+    assert apply_mux_options(changed, {"subs": True, "original_volume": 0.05})["original_volume"] == 0.1
+    off = argparse.Namespace(**{**quiet, "no_subs": True})
+    assert apply_mux_options(off, {"subs": True}) == {} and not off.subs
+    assert apply_mux_options(argparse.Namespace(**{**quiet, "no_subs": False}), None) == {}
+    assert reconcile_state({"version": v, "done": [], "max_seconds": None, "mux_options": {"subs": True}}, None)["mux_options"] == {"subs": True}
     assert stage_to_redo(argparse.Namespace(**quiet), STAGE_NAMES, True) is None
     assert stage_to_redo(loud, STAGE_NAMES, True) == "mux"
     assert stage_to_redo(loud, STAGE_NAMES, False) == "assemble"
@@ -511,6 +546,8 @@ def parse_args():
     parser.add_argument("--subs", action="store_true",
                         help="burn Vietnamese subtitles into a black bar added below the video (the original "
                              "Chinese text stays visible); on a finished job only the last stage is redone")
+    parser.add_argument("--no-subs", action="store_true",
+                        help="make this video without subtitles even if it was last made with them")
     parser.add_argument("--sub-font", default=None,
                         help="font with Vietnamese diacritics (default: SUB_FONT in .env, else Arial)")
     parser.add_argument("--sub-font-size", type=int, default=None,
@@ -566,6 +603,10 @@ def main():
     redo = stage_to_redo(args, state["done"], (job / "dub_output" / "dub_timeline.json").is_file())
     if redo:
         state["done"] = forget_from(state["done"], redo)
+    saved_options = state.get("mux_options")
+    if saved_options is None and (job / "dub_output" / "dub_subs.ass").is_file():
+        saved_options = {"subs": True}  # a video made before options were saved: its subtitle file shows it had them
+    state["mux_options"] = apply_mux_options(args, saved_options)  # after stage_to_redo: reuse is no change
     missing = stage_for_missing_files(job, state["done"])
     if missing:
         print(f"Files from an earlier CLEANUP are missing: redoing the {missing} stage "
