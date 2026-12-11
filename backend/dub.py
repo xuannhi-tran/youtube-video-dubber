@@ -266,9 +266,9 @@ def preflight():
         problems.append(f"Python package missing: pip install {package}")
     if shutil.which("ffmpeg") is None:
         problems.append("ffmpeg was not found on PATH")
-    for role in ("translate", "fit", "review"):
-        if role == "review" and not llm.role_configured("review"):
-            continue  # the review pass is optional
+    for role in ("translate", "fit", "review", "whole_review"):
+        if role in ("review", "whole_review") and not llm.role_configured(role):
+            continue  # the review passes are optional
         try:
             llm.settings(role=role)
         except (RuntimeError, ValueError) as error:
