@@ -864,8 +864,17 @@ def whole_review_key(segments, model_name, about=""):
     return hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def whole_review_wanted(whole_reviewer, reviewer, tracker):
+    """True when the whole-file review runs: it has an LLM (WHOLE_REVIEW_LLM_*, else the review role's),
+    and that is not the same LLM the chunk review switched off in this run."""
+    if not whole_reviewer:
+        return False
+    return not (tracker is not None and tracker.off and whole_reviewer == reviewer)
+
+
 def run_whole_file_review(segments, cache, reviewer, about=""):
     """The final segments after the whole-file review (saved in the cache, so a re-run costs no request).
+    `reviewer` names the whole_review role's LLM (part of the cache key).
     Any failure, a used-up daily quota included, keeps the draft, as the chunk review does."""
     key = whole_review_key(segments, reviewer, about)
     saved = cache.get(key)
@@ -877,7 +886,7 @@ def run_whole_file_review(segments, cache, reviewer, about=""):
     try:
         reviewed, changed = review_whole_file(
             segments,
-            lambda prompt: llm.generate(prompt, role="review", max_tokens=WHOLE_REVIEW_MAX_TOKENS,
+            lambda prompt: llm.generate(prompt, role="whole_review", max_tokens=WHOLE_REVIEW_MAX_TOKENS,
                                         timeout=WHOLE_REVIEW_TIMEOUT, attempts=WHOLE_REVIEW_ATTEMPTS),
             about,
         )
@@ -1469,6 +1478,25 @@ def run_local_checks():
             os.environ.pop(name, None)
             if value is not None:
                 os.environ[name] = value
+
+    # The whole-file review asks the whole_review role (WHOLE_REVIEW_LLM_*, else the review role's LLM).
+    roles = []
+    saved_cache_file, saved_generate = CACHE_FILE, llm.generate
+    folder = tempfile.TemporaryDirectory()
+    try:
+        globals()["CACHE_FILE"] = Path(folder.name) / "translate_cache.json"
+        llm.generate = lambda prompt, role=None, **options: roles.append(role) or "[]"
+        run_whole_file_review(video, {}, "g:big")
+        assert roles == ["whole_review"]
+    finally:
+        globals()["CACHE_FILE"], llm.generate = saved_cache_file, saved_generate
+        folder.cleanup()
+    gave_up = ReviewTracker(10)
+    gave_up.failed(quota=True)
+    assert whole_review_wanted("g:m", "g:m", ReviewTracker(10)) and whole_review_wanted("g:m", None, None)
+    assert not whole_review_wanted(None, "g:m", ReviewTracker(10))
+    assert not whole_review_wanted("g:m", "g:m", gave_up)  # the same LLM the chunk review gave up on
+    assert whole_review_wanted("g:big", "g:m", gave_up)    # its own LLM still runs
     saved_whole = {name: os.environ.pop(name, None) for name in ("TRANSLATE_WHOLE", "TRANSLATE_WHOLE_MODEL", "TRANSLATE_WHOLE_PROVIDER")}
     assert whole_settings() is None
     os.environ["TRANSLATE_WHOLE"] = "1"
@@ -1578,6 +1606,8 @@ def main():
         llm.settings(role="review")  # a missing key stops here, not after the first chunk
         pool = ThreadPoolExecutor(max_workers=review_workers())
         tracker = ReviewTracker(review_timeout())
+    # WHOLE_REVIEW_LLM_* when set, else the review role's LLM; describe() stops here on a missing key.
+    whole_reviewer = llm.describe(role="whole_review") if llm.role_configured("whole_review") else None
     whole = whole_settings()
     whole_name = f"{whole[0]}:{whole[1]}" if whole else None
     whole_done = {}
@@ -1726,14 +1756,14 @@ def main():
     write_json_atomic(PARTIAL_FILE, {"complete": True, "segments": final_segments})
 
     # Speech is reading the draft meanwhile; only translated_segments.json gets the changed lines.
-    if reviewer and not tracker.off:
+    if whole_review_wanted(whole_reviewer, reviewer, tracker):
         all_text = chunk_source_text(final_segments)
-        reviewed = run_whole_file_review(final_segments, cache, reviewer,
+        reviewed = run_whole_file_review(final_segments, cache, whole_reviewer,
                                          video_brief.context_block(info, brief, all_text))
         if reviewed != final_segments:
             final_segments = reviewed
             write_json_atomic(OUTPUT_FILE, final_segments)
-    elif reviewer:
+    elif whole_reviewer:
         print("\nWhole-file review skipped: the review was switched off in this run.", flush=True)
 
     if reused:
