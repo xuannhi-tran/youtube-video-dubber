@@ -30,6 +30,7 @@ import threading
 import time
 
 import cleanup
+import dub_block_builder as builder
 import llm
 import sync_copy
 import thumbnail
@@ -182,6 +183,18 @@ def run_local_checks():
         info = save_video_info(Path(folder), {"id": "a", "title": "标题", "channel": "c"}, "female")
         assert info["speaker"] == "female" and info["title"] == "标题"
         assert save_video_info(Path(folder), {"id": "a", "title": "标题"}, None)["speaker"] == "female"  # kept
+    with tempfile.TemporaryDirectory() as folder:
+        job = Path(folder)
+        assert blocks_changed_after_speech(job) == []  # nothing read yet
+        segments = [{"start": i * 6.0, "end": i * 6.0 + 5.5, "source_text": "句", "translated_text": f"Câu số {i}."}
+                    for i in range(4)]
+        (job / "dub_blocks.json").write_text(json.dumps(builder.build_blocks(segments)), encoding="utf-8")
+        (job / "translated_segments.json").write_text(json.dumps(segments), encoding="utf-8")
+        assert blocks_changed_after_speech(job) == []
+        segments[2]["translated_text"] = "Câu đã sửa."
+        (job / "translated_segments.json").write_text(json.dumps(segments), encoding="utf-8")
+        changed = blocks_changed_after_speech(job)
+        assert len(changed) == 1 and 3 in builder.build_blocks(segments)[changed[0] - 1]["segment_indices"]
 
 
 # ---------------------------------------------------------
@@ -343,6 +356,19 @@ def run_side_by_side(job, transcribe_args, on_translated):
         for process in running.values():
             process.wait()
             process.relay.join()
+
+
+def blocks_changed_after_speech(job):
+    """Ids of the blocks speech.py read (dub_blocks.json) that differ from translated_segments.json,
+    which pipeline.py patches after its whole-file review while speech is already reading."""
+    read = read_json_file(job / "dub_blocks.json")
+    segments = read_json_file(job / "translated_segments.json")
+    if not isinstance(read, list) or not isinstance(segments, list):
+        return []
+    final = builder.build_blocks(segments)
+    keys = ("start", "end", "translated_text", "segment_indices")
+    before = {block.get("block_id"): [block.get(key) for key in keys] for block in read if isinstance(block, dict)}
+    return [block["block_id"] for block in final if before.get(block["block_id"]) != [block[key] for key in keys]]
 
 
 def fetch_video(url):
@@ -594,6 +620,12 @@ def main():
             # Speech reads blocks while the rest of the video is still being translated.
             print(f"[{number + 1}/{len(STAGES)}] speech: {STAGES[number][1]} -- at the same time")
             run_side_by_side(job, transcribe_args(job, args), lambda: finish("transcribe"))
+            changed = blocks_changed_after_speech(job)
+            if changed:
+                # speech.py keeps the clips and shortened text of every unchanged block.
+                print(f"\nThe whole-file review changed {len(changed)} blocks "
+                      f"({', '.join(map(str, changed))}); shortening and reading only those again")
+                run_script(job, "speech.py")
             finish("speech")
             ran_alongside.add("speech")
             continue
