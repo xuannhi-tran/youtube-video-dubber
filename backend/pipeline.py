@@ -1006,6 +1006,19 @@ def review_whole():
     return (os.getenv("REVIEW_WHOLE") or "0").strip().lower() in ("1", "yes", "true", "on")
 
 
+def review_chunks():
+    """REVIEW_CHUNK=0 skips the review of each chunk during translation (on by default); the
+    whole-file review at the end still runs."""
+    return (os.getenv("REVIEW_CHUNK") or "1").strip().lower() not in ("0", "no", "false", "off")
+
+
+def chunk_goes_to_review(reviewer, made_by, whole_name):
+    """True when a chunk's draft is sent to the chunk review."""
+    if not reviewer or not review_chunks():
+        return False
+    return made_by != whole_name or review_whole()
+
+
 def whole_batch_size():
     value = (os.getenv("TRANSLATE_WHOLE_BATCH") or "").strip()
     if not value:
@@ -1425,6 +1438,37 @@ def run_local_checks():
     del os.environ["REVIEW_WHOLE"]
     if saved_review_whole is not None:
         os.environ["REVIEW_WHOLE"] = saved_review_whole
+
+    # REVIEW_CHUNK=0 skips the chunk review only; the whole-file review does not look at it.
+    saved_flags = {name: os.environ.pop(name, None) for name in ("REVIEW_CHUNK", "REVIEW_WHOLE")}
+    try:
+        assert review_chunks() and chunk_goes_to_review("g:m", "t:x", "w:y")
+        assert not chunk_goes_to_review(None, "t:x", "w:y")
+        assert not chunk_goes_to_review("g:m", "w:y", "w:y")  # made by the whole-video model
+        os.environ["REVIEW_WHOLE"] = "1"
+        assert chunk_goes_to_review("g:m", "w:y", "w:y")
+        for off in ("0", " off ", "false", "No"):
+            os.environ["REVIEW_CHUNK"] = off
+            assert not review_chunks() and not chunk_goes_to_review("g:m", "t:x", "w:y")
+        os.environ["REVIEW_CHUNK"] = "0"
+        assert not chunk_goes_to_review("g:m", "w:y", "w:y")  # REVIEW_WHOLE=1 does not bring it back
+        os.environ["REVIEW_CHUNK"] = "1"
+        assert review_chunks()
+        os.environ["REVIEW_CHUNK"] = "0"
+        saved_cache_file, saved_generate = CACHE_FILE, llm.generate
+        folder = tempfile.TemporaryDirectory()
+        try:
+            globals()["CACHE_FILE"] = Path(folder.name) / "translate_cache.json"
+            llm.generate = lambda prompt, **options: '[{"n": 2, "text": "ông ấy rất giàu."}]'
+            assert run_whole_file_review(video, {}, "g:m")[1]["translated_text"] == "ông ấy rất giàu."
+        finally:
+            globals()["CACHE_FILE"], llm.generate = saved_cache_file, saved_generate
+            folder.cleanup()
+    finally:
+        for name, value in saved_flags.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
     saved_whole = {name: os.environ.pop(name, None) for name in ("TRANSLATE_WHOLE", "TRANSLATE_WHOLE_MODEL", "TRANSLATE_WHOLE_PROVIDER")}
     assert whole_settings() is None
     os.environ["TRANSLATE_WHOLE"] = "1"
@@ -1541,7 +1585,11 @@ def main():
                      for index, chunk in enumerate(chunks)):
         all_text = " ".join(chunk_source_text(chunk) for chunk in chunks)
         whole_done = run_whole_translation(chunks, video_brief.context_block(info, brief, all_text), *whole)
-    print(f"\n[3/3] Translating with {current}" + (f", checking with {reviewer}..." if reviewer else "..."))
+    checking = "..."
+    if reviewer:
+        checking = (f", checking with {reviewer}..." if review_chunks()
+                    else f" (REVIEW_CHUNK=0: {reviewer} checks only the whole file at the end)...")
+    print(f"\n[3/3] Translating with {current}" + checking)
     reused = 0
     ready = {}      # chunk index -> its final translation (reviewed when a review model is set)
     pending = {}    # chunk index -> (future, draft, key, submitted at) of a review still running
@@ -1654,7 +1702,7 @@ def main():
             # The next draft is translated with the previous drafts as context, so it never waits for a review.
             context = (context + [(source["source_text"], item["text"]) for source, item in zip(chunk, translated)])[-CONTEXT_SEGMENTS:]
 
-            if not reviewer or (made_by == whole_name and not review_whole()):
+            if not chunk_goes_to_review(reviewer, made_by, whole_name):
                 ready[index] = translated
             else:
                 key = review_key(chunk, translated, reviewer, briefs[index])
