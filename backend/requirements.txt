@@ -1,6 +1,6 @@
 # Core (CPU or GPU). Exact versions of a tested setup: requirements-lock.txt
 faster-whisper==1.2.1
-yt-dlp==2026.8.19
+yt-dlp[default]>=2026.12
 vieneu==3.8.4
 httpx==0.28.1
 python-dotenv==1.2.3
