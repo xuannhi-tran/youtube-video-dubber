@@ -74,7 +74,7 @@ def load_whisper():
 # Speech that Whisper's voice detector (VAD) cut away leaves a hole in the transcript, and the dub is
 # silent there. A hole this long (seconds) triggers a second pass with a looser detector.
 GAP_SECONDS = 25
-WHISPER_VERSION = 2  # in the saved transcript's stamp: raise it to transcribe saved jobs again (2 = gap check)
+WHISPER_VERSION = 3  # in the saved transcript's stamp: raise it to transcribe saved jobs again (2 = gap check, 3 = voice detector off pass)
 LOOSE_VAD = {"threshold": 0.25, "min_silence_duration_ms": 3000, "speech_pad_ms": 600}
 
 
