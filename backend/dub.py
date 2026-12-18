@@ -167,13 +167,15 @@ def run_local_checks():
     make_thumbnail(Path("no-such-job"), argparse.Namespace(no_thumbnail=True))  # skipped: touches nothing
     # yt-dlp and the "not a bot" check: cookies from .env or the command line, then other player clients.
     assert cookie_arguments(None, None, {}) == []
-    assert cookie_arguments("chrome", None, {}) == ["--cookies-from-browser", "chrome"]
-    assert cookie_arguments(None, None, {"YT_COOKIES_FROM_BROWSER": " edge "}) == ["--cookies-from-browser", "edge"]
+    assert cookie_arguments("chrome", None, {}) == [["--cookies-from-browser", "chrome"]]
+    assert cookie_arguments(None, None, {"YT_COOKIES_FROM_BROWSER": " edge "}) == [["--cookies-from-browser", "edge"]]
     assert cookie_arguments("--exec", None, {}) == []   # an option is never taken for a browser name
     assert cookie_arguments(None, "/no/such/cookies.txt", {}) == []
+    assert cookie_arguments(None, __file__, {"YT_COOKIES_FROM_BROWSER": "chrome"}) == [
+        ["--cookies-from-browser", "chrome"], ["--cookies", __file__]]  # both: the file is the fallback
     assert is_bot_error("ERROR: [youtube] x: Sign in to confirm you\u2019re not a bot.") and not is_bot_error("HTTP 404")
     assert ytdlp_attempts([]) == [[], ALT_CLIENTS]
-    assert ytdlp_attempts(["--cookies", "c.txt"]) == [["--cookies", "c.txt"], ["--cookies", "c.txt"] + ALT_CLIENTS, ALT_CLIENTS]
+    assert ytdlp_attempts([["--cookies", "c.txt"]]) == [["--cookies", "c.txt"], ["--cookies", "c.txt"] + ALT_CLIENTS, ALT_CLIENTS]
 
     class Ran:
         def __init__(self, code, err="", out=""):
@@ -192,12 +194,20 @@ def run_local_checks():
     assert run_ytdlp(base, [], True, run=fake_run([Ran(1, bot), Ran(0)])).returncode == 0
     assert calls[1][3:5] == ALT_CLIENTS and calls[1][-1] == "url"
     calls.clear()
-    last = run_ytdlp(base, ["--cookies-from-browser", "chrome"], True, run=fake_run([Ran(1, bot), Ran(1, bot), Ran(1, bot)]))
+    chrome, cookie_file = ["--cookies-from-browser", "chrome"], ["--cookies", "c.txt"]
+    last = run_ytdlp(base, [chrome], True, run=fake_run([Ran(1, bot), Ran(1, bot), Ran(1, bot)]))
     assert last.returncode == 1 and len(calls) == 3 and "--cookies-from-browser" not in calls[2]
     calls.clear()
-    run_ytdlp(base, ["--cookies-from-browser", "chrome"], True,
-              run=fake_run([Ran(1, "ERROR: Could not copy Chrome cookie database"), Ran(0)]))
-    assert len(calls) == 2                      # a cookie source that cannot be read: try again
+    run_ytdlp(base, [chrome], True, run=fake_run([Ran(1, "ERROR: Could not copy Chrome cookie database"), Ran(0)]))
+    assert len(calls) == 2 and calls[1][3:5] == ALT_CLIENTS  # unreadable browser: skip to no cookies
+    calls.clear()
+    dpapi = "ERROR: Failed to decrypt with DPAPI. See https://github.com/yt-dlp/yt-dlp/issues/10927"
+    assert run_ytdlp(base, [chrome, cookie_file], True, run=fake_run([Ran(1, dpapi), Ran(0)])).returncode == 0
+    assert calls[1][3:5] == cookie_file        # Chrome cannot be decrypted: the cookies file is next
+    calls.clear()
+    run_ytdlp(base, [chrome, cookie_file], True, run=fake_run([Ran(1, dpapi), Ran(1, bot), Ran(1, bot), Ran(0)]))
+    assert [call[3:5] for call in calls] == [chrome, cookie_file, cookie_file, ALT_CLIENTS]
+    assert calls[2][5:7] == ALT_CLIENTS
     calls.clear()
     assert run_ytdlp(base, [], True, run=fake_run([Ran(1, "ERROR: HTTP Error 404")])).returncode == 1 and len(calls) == 1
     assert BOT_HINT in failure_message("x", Ran(1, bot)) and BOT_HINT not in failure_message("x", Ran(1, "HTTP 404"))
@@ -463,26 +473,41 @@ def is_bot_error(text):
 
 
 def cookie_arguments(browser=None, cookies_file=None, environ=None):
-    """yt-dlp options for the cookies chosen on the command line, else in .env; [] when none."""
+    """yt-dlp cookie options to try in turn (browser first, then cookies.txt), from the command line,
+    else .env; [] when none. Both are kept: Chrome and Edge on Windows often cannot be decrypted
+    (DPAPI / app-bound encryption), and the file then still works."""
     environ = os.environ if environ is None else environ
     browser = (browser or environ.get("YT_COOKIES_FROM_BROWSER") or "").strip()
     cookies_file = (cookies_file or environ.get("YT_COOKIES_FILE") or "").strip()
+    sources = []
     if browser and not browser.startswith("-"):
-        return ["--cookies-from-browser", browser]
+        sources.append(["--cookies-from-browser", browser])
     if cookies_file:
         if Path(cookies_file).is_file():
-            return ["--cookies", cookies_file]
-        print(f"YT_COOKIES_FILE {cookies_file!r} not found; going on without cookies.", flush=True)
-    return []
+            sources.append(["--cookies", cookies_file])
+        else:
+            print(f"YT_COOKIES_FILE {cookies_file!r} not found; going on without it.", flush=True)
+    return sources
 
 
-def ytdlp_attempts(cookies):
-    """The extra yt-dlp options to try in turn: as configured, another player client, then no cookies."""
-    attempts = [list(cookies)]
-    attempts.append(list(cookies) + ALT_CLIENTS)
-    if cookies:
+def ytdlp_attempts(sources):
+    """The extra yt-dlp options to try in turn: each cookie source, then each with another player
+    client, then no cookies."""
+    attempts = [list(source) for source in sources] or [[]]
+    attempts += [list(source) + ALT_CLIENTS for source in sources] or [list(ALT_CLIENTS)]
+    if sources:
         attempts.append(list(ALT_CLIENTS))
     return attempts
+
+
+def describe_attempt(extra):
+    if "--cookies-from-browser" in extra:
+        what = f"with the cookies of {extra[extra.index('--cookies-from-browser') + 1]}"
+    elif "--cookies" in extra:
+        what = "with the cookies file"
+    else:
+        what = "without cookies"
+    return what + (" and another player client" if ALT_CLIENTS[-1] in extra else "")
 
 
 def run_ytdlp(command, cookies, capture_output, run=subprocess.run, **options):
@@ -493,20 +518,21 @@ def run_ytdlp(command, cookies, capture_output, run=subprocess.run, **options):
     """
     result = None
     attempts = ytdlp_attempts(cookies)
-    for number, extra in enumerate(attempts, start=1):
+    while attempts:
+        extra = attempts.pop(0)
         full = command[:3] + extra + command[3:]
         result = run(full, stdout=subprocess.PIPE if capture_output else None, stderr=subprocess.PIPE,
                      text=True, encoding="utf-8", errors="replace", **options)
         if result.returncode == 0:
             return result
         error = (result.stderr or "").lower()
-        retry = is_bot_error(error) or (extra and any(marker in error for marker in COOKIE_FAILURE_MARKERS))
-        if not retry or number == len(attempts):
+        unreadable = extra[:2] != ALT_CLIENTS[:2] and extra and any(marker in error for marker in COOKIE_FAILURE_MARKERS)
+        if unreadable:  # this cookie source fails the same way every time: skip its other attempts
+            attempts = [later for later in attempts if later[:2] != extra[:2]]
+        if not (is_bot_error(error) or unreadable) or not attempts:
             break
         reason = ((result.stderr or "").strip().splitlines() or ["no message"])[-1][:160]
-        print(f"yt-dlp failed ({reason}); trying again "
-              + ("without cookies" if number == len(attempts) - 1 and cookies else "with another player client")
-              + "...", flush=True)
+        print(f"yt-dlp failed ({reason}); trying again {describe_attempt(attempts[0])}...", flush=True)
     return result
 
 
