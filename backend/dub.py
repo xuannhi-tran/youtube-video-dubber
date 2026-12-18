@@ -165,7 +165,42 @@ def run_local_checks():
     assert reconcile_state({"done": ["download", "assemble"], "max_seconds": None}, None)["done"] == ["download"]
 
     make_thumbnail(Path("no-such-job"), argparse.Namespace(no_thumbnail=True))  # skipped: touches nothing
-    assert mux_volume_args(argparse.Namespace(original_volume=None)) == []
+    # yt-dlp and the "not a bot" check: cookies from .env or the command line, then other player clients.
+    assert cookie_arguments(None, None, {}) == []
+    assert cookie_arguments("chrome", None, {}) == ["--cookies-from-browser", "chrome"]
+    assert cookie_arguments(None, None, {"YT_COOKIES_FROM_BROWSER": " edge "}) == ["--cookies-from-browser", "edge"]
+    assert cookie_arguments("--exec", None, {}) == []   # an option is never taken for a browser name
+    assert cookie_arguments(None, "/no/such/cookies.txt", {}) == []
+    assert is_bot_error("ERROR: [youtube] x: Sign in to confirm you\u2019re not a bot.") and not is_bot_error("HTTP 404")
+    assert ytdlp_attempts([]) == [[], ALT_CLIENTS]
+    assert ytdlp_attempts(["--cookies", "c.txt"]) == [["--cookies", "c.txt"], ["--cookies", "c.txt"] + ALT_CLIENTS, ALT_CLIENTS]
+
+    class Ran:
+        def __init__(self, code, err="", out=""):
+            self.returncode, self.stderr, self.stdout = code, err, out
+    calls = []
+    def fake_run(results):
+        queue = list(results)
+        def run(command, **options):
+            calls.append(command)
+            return queue.pop(0)
+        return run
+    bot = "ERROR: Sign in to confirm you\u2019re not a bot"
+    base = ["py", "-m", "yt_dlp", "--no-playlist", "url"]
+    assert run_ytdlp(base, [], True, run=fake_run([Ran(0, "", "{}")])).returncode == 0 and len(calls) == 1
+    calls.clear()
+    assert run_ytdlp(base, [], True, run=fake_run([Ran(1, bot), Ran(0)])).returncode == 0
+    assert calls[1][3:5] == ALT_CLIENTS and calls[1][-1] == "url"
+    calls.clear()
+    last = run_ytdlp(base, ["--cookies-from-browser", "chrome"], True, run=fake_run([Ran(1, bot), Ran(1, bot), Ran(1, bot)]))
+    assert last.returncode == 1 and len(calls) == 3 and "--cookies-from-browser" not in calls[2]
+    calls.clear()
+    run_ytdlp(base, ["--cookies-from-browser", "chrome"], True,
+              run=fake_run([Ran(1, "ERROR: Could not copy Chrome cookie database"), Ran(0)]))
+    assert len(calls) == 2                      # a cookie source that cannot be read: try again
+    calls.clear()
+    assert run_ytdlp(base, [], True, run=fake_run([Ran(1, "ERROR: HTTP Error 404")])).returncode == 1 and len(calls) == 1
+    assert BOT_HINT in failure_message("x", Ran(1, bot)) and BOT_HINT not in failure_message("x", Ran(1, "HTTP 404"))
     assert mux_volume_args(argparse.Namespace(original_volume=0.04)) == ["--original-volume", 0.04]
     quiet = dict(subs=False, sub_font=None, sub_font_size=None, sub_bar=None, redo=None, original_volume=None)
     assert mux_subs_args(argparse.Namespace(**quiet)) == []
@@ -406,16 +441,95 @@ def blocks_changed_after_speech(job):
     return [block["block_id"] for block in final if before.get(block["block_id"]) != [block[key] for key in keys]]
 
 
-def fetch_video(url):
+# YouTube often answers "Sign in to confirm you're not a bot". yt-dlp then needs the cookies of a browser
+# that is signed in to YouTube (--cookies-from-browser) or a cookies.txt (--cookies), and sometimes a
+# different player client. Settings: --yt-cookies-from-browser / --yt-cookies, else YT_COOKIES_FROM_BROWSER /
+# YT_COOKIES_FILE in .env. Each yt-dlp call is tried with them, then with another player client, then
+# (when cookies could not be used) without cookies.
+BOT_MARKERS = ("not a bot", "confirm you", "sign in to confirm")
+ALT_CLIENTS = ["--extractor-args", "youtube:player_client=tv,mweb"]
+COOKIE_FAILURE_MARKERS = ("cookie", "keyring", "decrypt", "database is locked", "could not copy")
+BOT_HINT = (
+    "YouTube đang chặn vì nghĩ đây là bot. Cách xử lý: 1) cập nhật yt-dlp: pip install -U yt-dlp; "
+    "2) đăng nhập YouTube trên Chrome/Edge rồi đặt YT_COOKIES_FROM_BROWSER=chrome (hoặc edge, firefox) trong .env "
+    "(trên Windows phải đóng hẳn Chrome/Edge khi tải), hoặc chọn trình duyệt trong trang web; "
+    "3) hoặc xuất cookies.txt rồi đặt YT_COOKIES_FILE=đường dẫn."
+)
+
+
+def is_bot_error(text):
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in BOT_MARKERS)
+
+
+def cookie_arguments(browser=None, cookies_file=None, environ=None):
+    """yt-dlp options for the cookies chosen on the command line, else in .env; [] when none."""
+    environ = os.environ if environ is None else environ
+    browser = (browser or environ.get("YT_COOKIES_FROM_BROWSER") or "").strip()
+    cookies_file = (cookies_file or environ.get("YT_COOKIES_FILE") or "").strip()
+    if browser and not browser.startswith("-"):
+        return ["--cookies-from-browser", browser]
+    if cookies_file:
+        if Path(cookies_file).is_file():
+            return ["--cookies", cookies_file]
+        print(f"YT_COOKIES_FILE {cookies_file!r} not found; going on without cookies.", flush=True)
+    return []
+
+
+def ytdlp_attempts(cookies):
+    """The extra yt-dlp options to try in turn: as configured, another player client, then no cookies."""
+    attempts = [list(cookies)]
+    attempts.append(list(cookies) + ALT_CLIENTS)
+    if cookies:
+        attempts.append(list(ALT_CLIENTS))
+    return attempts
+
+
+def run_ytdlp(command, cookies, capture_output, run=subprocess.run, **options):
+    """Run yt-dlp (`command` without options for cookies) until an attempt works; return the last result.
+
+    Only a bot check, or a cookie source that cannot be read, starts the next attempt.
+    stderr is always collected, shown after the run, and kept on the result.
+    """
+    result = None
+    attempts = ytdlp_attempts(cookies)
+    for number, extra in enumerate(attempts, start=1):
+        full = command[:3] + extra + command[3:]
+        result = run(full, stdout=subprocess.PIPE if capture_output else None, stderr=subprocess.PIPE,
+                     text=True, encoding="utf-8", errors="replace", **options)
+        if result.returncode == 0:
+            return result
+        error = (result.stderr or "").lower()
+        retry = is_bot_error(error) or (extra and any(marker in error for marker in COOKIE_FAILURE_MARKERS))
+        if not retry or number == len(attempts):
+            break
+        reason = ((result.stderr or "").strip().splitlines() or ["no message"])[-1][:160]
+        print(f"yt-dlp failed ({reason}); trying again "
+              + ("without cookies" if number == len(attempts) - 1 and cookies else "with another player client")
+              + "...", flush=True)
+    return result
+
+
+def failure_message(what, result, show_error=True):
+    text = (result.stderr or "").strip()
+    message = f"{what}\n{text}" if text and show_error else what
+    if is_bot_error(text):
+        message += "\n" + BOT_HINT
+    elif "sign in" in text.lower() or "private" in text.lower():
+        message += "\nVideo này cần đăng nhập: dùng YT_COOKIES_FROM_BROWSER hoặc YT_COOKIES_FILE (xem README)."
+    return message
+
+
+def fetch_video(url, cookies=()):
     """(video id, yt-dlp's metadata) of the link: the title and description help the translation."""
     command = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--skip-download", "--dump-single-json", url]
-    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+    result = run_ytdlp(command, cookies, capture_output=True)
     try:
         data = json.loads(result.stdout) if result.returncode == 0 else None
     except ValueError:
         data = None
     if not isinstance(data, dict) or not data.get("id"):
-        raise SystemExit(f"yt-dlp could not read that link:\n{result.stderr.strip()}")
+        raise SystemExit(failure_message("yt-dlp could not read that link:", result))
     return safe_id(str(data["id"])), data
 
 
@@ -435,7 +549,7 @@ def voice_for(speaker):
     return (os.getenv(f"TTS_VOICE_{speaker.upper()}") or "").strip() or None
 
 
-def download(url, job, max_height):
+def download(url, job, max_height, cookies=()):
     video = job / "source.mp4"
     height = f"[height<={max_height}]"
     formats = (
@@ -449,8 +563,12 @@ def download(url, job, max_height):
         "-o", str(job / "source.%(ext)s"), url,
     ]
     print("\n>>> yt-dlp", flush=True)
-    if subprocess.run(command).returncode != 0 or not video.exists():
-        raise SystemExit("Download failed. Update yt-dlp (pip install -U yt-dlp) and try again.")
+    result = run_ytdlp(command, cookies, capture_output=False)
+    if result.stderr:
+        print(result.stderr.strip(), flush=True)
+    if result.returncode != 0 or not video.exists():
+        raise SystemExit(failure_message("Download failed. Update yt-dlp (pip install -U yt-dlp) and try again.",
+                                         result, show_error=False))
 
     audio = job / "source.wav"
     print("\n>>> ffmpeg (extract audio)", flush=True)
@@ -544,7 +662,7 @@ def make_thumbnail(job, args):
 
 def stage_actions(url, job, args):
     return {
-        "download": lambda: download(url, job, args.max_height),
+        "download": lambda: download(url, job, args.max_height, cookie_arguments(args.yt_cookies_from_browser, args.yt_cookies)),
         "transcribe": lambda: run_script(job, "pipeline.py", *transcribe_args(job, args)),
         "speech": lambda: run_script(job, "speech.py", *(["--fresh"] if args.redo == "speech" else [])),
         "assemble": lambda: run_script(job, "assemble_dub.py"),
@@ -564,6 +682,11 @@ def parse_args():
                         help="only dub the first N seconds (default: the whole video)")
     parser.add_argument("--max-height", type=int, default=720,
                         help="largest video height to download (default 720)")
+    parser.add_argument("--yt-cookies-from-browser", default=None, metavar="BROWSER",
+                        help="read the YouTube cookies of this browser (chrome, edge, firefox, brave...) when "
+                             "YouTube asks to confirm you are not a bot (default: YT_COOKIES_FROM_BROWSER in .env)")
+    parser.add_argument("--yt-cookies", default=None, metavar="FILE",
+                        help="cookies.txt for yt-dlp (default: YT_COOKIES_FILE in .env)")
     parser.add_argument("--redo", choices=STAGE_NAMES,
                         help="run this stage again, and every stage after it")
     parser.add_argument("--original-volume", type=float, default=None,
@@ -610,7 +733,8 @@ def main():
     args = parse_args()
     preflight()
 
-    video_id, data = fetch_video(args.url)
+    cookies = cookie_arguments(args.yt_cookies_from_browser, args.yt_cookies)
+    video_id, data = fetch_video(args.url, cookies)
     job = JOBS_DIR / video_id
     job.mkdir(parents=True, exist_ok=True)
     info = save_video_info(job, data, args.speaker)
@@ -641,7 +765,7 @@ def main():
     save_state(job, state)
     if "mux" not in state["done"] and not (job / "source.mp4").is_file() and (job / "transcript_raw.json").is_file():
         print("The source video was removed by CLEANUP: downloading it again")
-        download(args.url, job, args.max_height)
+        download(args.url, job, args.max_height, cookies)
 
     def finish(name):
         state["done"].append(name)

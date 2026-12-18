@@ -86,6 +86,11 @@ def validate_request(data):
         if speaker not in ("auto", "male", "female"):
             raise ValueError("Người nói phải là tự đoán, nam hoặc nữ.")
         arguments += ["--speaker", speaker]
+    browser = str(data.get("yt_cookies_from_browser") or "").strip()
+    if browser:
+        if not re.fullmatch(r"[A-Za-z]+(\+[A-Za-z0-9]+)?(:[^\s\-][^\s]*)?", browser):
+            raise ValueError("Trình duyệt lấy cookies phải là chrome, edge, firefox, brave...")
+        arguments += ["--yt-cookies-from-browser", browser]
     return url, arguments
 
 
@@ -161,6 +166,14 @@ def run_local_checks():
     assert validate_request({"url": "https://x.com/v"})[1] == []
     assert validate_request({"url": "https://x.com/v", "speaker": "female"})[1] == ["--speaker", "female"]
     assert validate_request({"url": "https://x.com/v", "speaker": ""})[1] == []
+    assert validate_request({"url": "https://x.com/v", "yt_cookies_from_browser": "edge"})[1] == ["--yt-cookies-from-browser", "edge"]
+    assert validate_request({"url": "https://x.com/v", "yt_cookies_from_browser": ""})[1] == []
+    try:
+        validate_request({"url": "https://x.com/v", "yt_cookies_from_browser": "--exec x"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an option must not pass as a browser name")
     for bad in (None, {}, {"url": "ftp://x"}, {"url": "-o evil"}, {"url": "https://a b"},
                 {"url": "https://x.com", "original_volume": "2"},
                 {"url": "https://x.com", "original_volume": "abc"},

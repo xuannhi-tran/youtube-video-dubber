@@ -70,6 +70,15 @@ a { color:var(--accent); }
     <details><summary>Tuỳ chọn nâng cao</summary><div class="opts">
       <label><input id="subs" type="checkbox"> Thêm phụ đề tiếng Việt (dải đen dưới video)</label>
       <label>Âm gốc <input id="vol" type="number" min="0" max="1" step="0.01" placeholder="0.02"></label>
+      <label>Cookies YouTube
+        <select id="cookies" title="Khi YouTube báo 'Sign in to confirm you're not a bot': lấy cookies từ trình duyệt đã đăng nhập YouTube (trên Windows phải đóng hẳn trình duyệt đó). Để trống thì dùng YT_COOKIES_FROM_BROWSER / YT_COOKIES_FILE trong .env">
+          <option value="">Theo .env</option>
+          <option value="chrome">Chrome</option>
+          <option value="edge">Edge</option>
+          <option value="firefox">Firefox</option>
+          <option value="brave">Brave</option>
+        </select>
+      </label>
       <label>Chỉ thử <input id="secs" type="number" min="1" step="1" placeholder="hết"> giây đầu</label>
     </div></details>
     <div id="err" class="err"></div>
@@ -91,7 +100,7 @@ $("form").addEventListener("submit", async ev => {
   ev.preventDefault();
   $("err").textContent = "";
   const body = {url: $("url").value, subs: $("subs").checked, original_volume: $("vol").value, max_seconds: $("secs").value,
-                speaker: $("speaker").value};
+                speaker: $("speaker").value, yt_cookies_from_browser: $("cookies").value};
   const res = await fetch("/api/jobs", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
   const data = await res.json();
   if (!res.ok) { $("err").textContent = data.error || "Lỗi"; return; }
