@@ -21,7 +21,7 @@ It is an offline pipeline, not real-time. Speech recognition and the voice run o
 
 - **Windows** with Python 3.10+ (the exact versions in `backend/requirements-lock.txt` were tested on Python 3.14). This is the only platform it has been tested on; Linux/macOS may need small changes (for example in `cuda_dlls.py`).
 - **An NVIDIA GPU** for Whisper: the code loads `large-v3` on CUDA in float16 (about 3 GB download, roughly 4-5 GB of VRAM). Developed on an RTX 4060 Laptop with 8 GB. Reading the voice on the GPU (`TTS_DEVICE=cuda`) is optional and shares the same card. Without a GPU, change `device` in `pipeline.py` and expect it to be much slower.
-- **ffmpeg** and **ffprobe** on your PATH, and **yt-dlp** (installed by pip below).
+- **ffmpeg** and **ffprobe** on your PATH, and **yt-dlp** (installed by pip below). Recent YouTube needs yt-dlp to solve a JavaScript challenge, which takes a JavaScript runtime such as [Deno](https://deno.com) on your PATH and the solver scripts that come with `yt-dlp[default]` (in `requirements.txt`); without them the download stops with "Requested format is not available".
 - An **LLM**: a free Groq or Gemini API key, or a local model through [Ollama](https://ollama.com) or LM Studio (optional).
 - About 10 GB of free disk for models, plus space for videos (see [Freeing disk space](#freeing-disk-space)).
 
