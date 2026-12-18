@@ -74,7 +74,7 @@ def load_whisper():
 # Speech that Whisper's voice detector (VAD) cut away leaves a hole in the transcript, and the dub is
 # silent there. A hole this long (seconds) triggers a second pass with a looser detector.
 GAP_SECONDS = 25
-WHISPER_VERSION = 3  # in the saved transcript's stamp: raise it to transcribe saved jobs again (2 = gap check, 3 = no-VAD pass)
+WHISPER_VERSION = 2  # in the saved transcript's stamp: raise it to transcribe saved jobs again (2 = gap check)
 LOOSE_VAD = {"threshold": 0.25, "min_silence_duration_ms": 3000, "speech_pad_ms": 600}
 
 
@@ -756,6 +756,154 @@ def review_key(chunk, draft, model_name, brief=None):
 
 
 # ---------------------------------------------------------
+# WHOLE-FILE REVIEW (one request after the translation)
+# ---------------------------------------------------------
+# The chunk review sees ~20 s at a time, so it cannot catch what goes wrong across chunks: one
+# person called "ông" here and "bà" later, a name spelled two ways, a line repeated or lost where
+# two chunks meet. Once translated_segments.json is written, the review model reads the whole
+# transcript next to the whole translation in ONE request and returns only those lines. Speech is
+# already reading the draft by then; dub.py reads again only the blocks this changes.
+
+# Part of the whole-file review's cache key: raise it when its prompt changes.
+WHOLE_REVIEW_PROMPT_VERSION = 1
+WHOLE_REVIEW_MAX_TOKENS = 16000  # answer length allowed (only the corrected lines come back)
+WHOLE_REVIEW_TIMEOUT = 600  # seconds for the answer: the request holds the whole video
+WHOLE_REVIEW_ATTEMPTS = 2  # an overloaded model (503) is asked once more, not five times
+LINE_END_MARKS = ".?!…,;:"
+
+
+def build_whole_review_prompt(segments, about=""):
+    lines = "\n".join(
+        f"{number}. {item['source_text']}  =>  {item['translated_text']}"
+        for number, item in enumerate(segments, start=1)
+    )
+    glossary_lines = prompt_lines(GLOSSARY, chunk_source_text(segments))
+    glossary_rule = (
+        f"- Glossary, keep these terms exactly as written where they appear:\n{glossary_lines}\n"
+        if glossary_lines else ""
+    )
+    return f"""
+You are the final editor of a Chinese to Vietnamese video dub. Below is the WHOLE video as numbered
+lines: the Chinese original, then "=>", then the Vietnamese that a voice-over will read. The
+translation was made in passages of about 20 seconds, and each passage was already checked on its
+own. Your only job is what nobody could see inside one passage: problems ACROSS the video.
+
+Change a line only when it has one of these problems:
+- the same person is called or addressed inconsistently: a man becomes "bà" (for example after his
+  wife was mentioned), a speaker switches between "tôi" and "mình", the audience switches between
+  "bạn" and "các bạn" for no reason in the Chinese. Use what the rest of the video makes clear;
+- the same name or term is written in different ways: use the spelling the video uses most, or
+  the glossary's;
+- a line repeats the content of the line before or after it where two passages meet, although the
+  Chinese does not repeat it: keep the meaning of this line's own Chinese only;
+- a line misses part of its own Chinese where two passages meet (the words were put in, or left
+  out of, the neighbouring line): restore it in this line.
+Do NOT rewrite a line that is already right. Do NOT polish style, word choice or fluency: those
+lines were checked already. Most videos need only a few changes, often none.
+Leave every line you do not change out of your answer.
+
+Rules for a corrected line:
+- change only the words that fix the problem; keep everything else as it is;
+- never more than a third longer than the line it replaces (the dub has to fit the same time);
+- it keeps the line's place in the sentence: same split between lines, same . ? ! or comma at the end;
+- no Chinese characters, parentheses, quotation marks or symbols.
+{glossary_rule}
+Return ONLY a JSON array of the lines you fix, for example
+[{{"n": 3, "text": "corrected Vietnamese"}}]
+and [] if no line needs a change.
+
+{about}{lines}
+"""
+
+
+def line_end(text):
+    """The punctuation mark a line ends with ('' for none): dub blocks are cut at these marks."""
+    last = text.rstrip().rstrip("\"'”’»)]}").rstrip()[-1:]
+    return last if last in LINE_END_MARKS else ""
+
+
+def review_whole_file(segments, generate, about=""):
+    """(the segments with the model's corrections, numbers of the changed lines). The segments
+    themselves when the answer is unusable; a quota or server error is raised to the caller."""
+    draft = [{"text": item["translated_text"]} for item in segments]
+    prompt = build_whole_review_prompt(segments, about)
+    for attempt in (1, 2):
+        request = prompt if attempt == 1 else prompt + (
+            "\n\nYour previous answer could not be read. Answer with ONLY a JSON array like "
+            '[{"n": 3, "text": "..."}], or [].')
+        try:
+            answer = generate(request)
+            corrections, skipped = parse_review(answer, len(draft)), []
+        except ValueError as error:
+            print(f"Whole-file review answer not usable ({error}). Attempt {attempt}/2", flush=True)
+            continue
+        for number in sorted(corrections):
+            if line_end(corrections[number]) != line_end(draft[number - 1]["text"]):
+                skipped.append(f"line {number}: ends differently from the draft")
+                del corrections[number]
+        reviewed, _ = apply_review(draft, corrections, skipped)
+        if skipped:
+            print(f"Whole-file review: {len(skipped)} fixes not used ({'; '.join(skipped)})", flush=True)
+        changed = [number for number, (old, new) in enumerate(zip(draft, reviewed), start=1)
+                   if old["text"] != new["text"]]
+        result = [{**item, "translated_text": new["text"]} for item, new in zip(segments, reviewed)]
+        return result, changed
+    print("Keeping the draft translation for the whole video.", flush=True)
+    return segments, []
+
+
+def whole_review_key(segments, model_name, about=""):
+    request = {
+        "whole_review": model_name,
+        "source": [item["source_text"] for item in segments],
+        "draft": [item["translated_text"] for item in segments],
+        "glossary": relevant(GLOSSARY, chunk_source_text(segments)),
+        "about": about,
+        "prompt": WHOLE_REVIEW_PROMPT_VERSION,
+    }
+    return hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def whole_review_wanted(whole_reviewer, reviewer, tracker):
+    """True when the whole-file review runs: it has an LLM (WHOLE_REVIEW_LLM_*, else the review role's),
+    and that is not the same LLM the chunk review switched off in this run."""
+    if not whole_reviewer:
+        return False
+    return not (tracker is not None and tracker.off and whole_reviewer == reviewer)
+
+
+def run_whole_file_review(segments, cache, reviewer, about=""):
+    """The final segments after the whole-file review (saved in the cache, so a re-run costs no request).
+    `reviewer` names the whole_review role's LLM (part of the cache key).
+    Any failure, a used-up daily quota included, keeps the draft, as the chunk review does."""
+    key = whole_review_key(segments, reviewer, about)
+    saved = cache.get(key)
+    if isinstance(saved, list) and len(saved) == len(segments) and all(isinstance(text, str) for text in saved):
+        print("\nWhole-file review: saved result", flush=True)
+        return [{**item, "translated_text": text} for item, text in zip(segments, saved)]
+    print(f"\nWhole-file review of {len(segments)} lines with {reviewer} "
+          "(names, pronouns and terms across the video)...", flush=True)
+    try:
+        reviewed, changed = review_whole_file(
+            segments,
+            lambda prompt: llm.generate(prompt, role="whole_review", max_tokens=WHOLE_REVIEW_MAX_TOKENS,
+                                        timeout=WHOLE_REVIEW_TIMEOUT, attempts=WHOLE_REVIEW_ATTEMPTS),
+            about,
+        )
+    except (llm.QuotaExhausted, llm.LLMError, RuntimeError) as error:
+        print(f"Whole-file review failed ({str(error)[:150]}); keeping the draft translation. "
+              "Running the same command again tries it again.", flush=True)
+        return segments
+    for number in changed:
+        print(f"  line {number}: {segments[number - 1]['translated_text']}\n"
+              f"        -> {reviewed[number - 1]['translated_text']}", flush=True)
+    print(f"Whole-file review changed {len(changed)} of {len(segments)} lines.", flush=True)
+    cache[key] = [item["translated_text"] for item in reviewed]
+    write_json_atomic(CACHE_FILE, cache)
+    return reviewed
+
+
+# ---------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------
 
@@ -865,6 +1013,19 @@ def review_whole():
     """REVIEW_WHOLE=1 also reviews chunks the whole-video model translated (off: a weaker reviewer
     should not rewrite a stronger model's translation; the check after shortening still runs)."""
     return (os.getenv("REVIEW_WHOLE") or "0").strip().lower() in ("1", "yes", "true", "on")
+
+
+def review_chunks():
+    """REVIEW_CHUNK=0 skips the review of each chunk during translation (on by default); the
+    whole-file review at the end still runs."""
+    return (os.getenv("REVIEW_CHUNK") or "1").strip().lower() not in ("0", "no", "false", "off")
+
+
+def chunk_goes_to_review(reviewer, made_by, whole_name):
+    """True when a chunk's draft is sent to the chunk review."""
+    if not reviewer or not review_chunks():
+        return False
+    return made_by != whole_name or review_whole()
 
 
 def whole_batch_size():
@@ -1168,6 +1329,44 @@ def run_local_checks():
     assert review_key(review_source, draft, "a:b") == review_key(review_source, draft, "a:b")
     assert review_key(review_source, draft, "a:b") != review_key(review_source, draft, "c:d")
     assert review_key(review_source, draft, "a:b") != review_key(review_source, draft[:2] + [{"text": "khác."}], "a:b")
+
+    # Whole-file review: one request for the whole video; a fix that would move a block's cut is not used.
+    video = [{"start": float(i), "end": i + 1.0, "source_text": f"巴菲特{i}", "translated_text": text}
+             for i, text in enumerate(["Buffett nói với vợ ông,", "bà ấy rất giàu.", "Ông ấy cười"])]
+    prompt = build_whole_review_prompt(video, "About: X\n\n")
+    assert "1. 巴菲特0  =>  Buffett nói với vợ ông," in prompt and "About: X" in prompt
+    assert line_end("rất giàu.”") == "." and line_end("Ông ấy cười") == "" and line_end("vậy,") == ","
+    asked = []
+    def whole_reviewer(prompt):
+        asked.append(prompt)
+        return ("không phải JSON" if len(asked) == 1 else
+                '[{"n": 2, "text": "ông ấy rất giàu."}, {"n": 3, "text": "Ông ấy cười."}, {"n": 1, "text": "x 用"}]')
+    reviewed, changed = review_whole_file(video, whole_reviewer)
+    assert changed == [2] and reviewed[1]["translated_text"] == "ông ấy rất giàu." and len(asked) == 2
+    assert reviewed[1]["start"] == 1.0 and reviewed[2] == video[2] and video[1]["translated_text"] == "bà ấy rất giàu."
+    assert review_whole_file(video, lambda prompt: "xin lỗi") == (video, [])
+    assert whole_review_key(video, "a:b") == whole_review_key(video, "a:b")
+    assert whole_review_key(video, "a:b") != whole_review_key(reviewed, "a:b")
+    assert whole_review_key(video, "a:b") != whole_review_key(video, "a:b", "About: X")
+    import tempfile
+    saved_cache_file, saved_generate = CACHE_FILE, llm.generate
+    folder = tempfile.TemporaryDirectory()
+    try:
+        globals()["CACHE_FILE"] = Path(folder.name) / "translate_cache.json"
+        whole_cache = {}
+        llm.generate = lambda prompt, **options: '[{"n": 2, "text": "ông ấy rất giàu."}]'
+        assert run_whole_file_review(video, whole_cache, "a:b") == reviewed and len(whole_cache) == 1
+        llm.generate = lambda prompt, **options: (_ for _ in ()).throw(AssertionError("cached: no request"))
+        assert run_whole_file_review(video, whole_cache, "a:b") == reviewed
+        def out_of_quota(prompt, **options):
+            raise llm.QuotaExhausted("daily limit")
+        llm.generate = out_of_quota
+        assert run_whole_file_review(video, {}, "a:b") == video  # the draft stays
+        assert json.loads(CACHE_FILE.read_text(encoding="utf-8")) == whole_cache
+    finally:
+        globals()["CACHE_FILE"], llm.generate = saved_cache_file, saved_generate
+        folder.cleanup()
+
     os.environ["REVIEW_WORKERS"] = "0"
     try:
         review_workers()
@@ -1248,6 +1447,56 @@ def run_local_checks():
     del os.environ["REVIEW_WHOLE"]
     if saved_review_whole is not None:
         os.environ["REVIEW_WHOLE"] = saved_review_whole
+
+    # REVIEW_CHUNK=0 skips the chunk review only; the whole-file review does not look at it.
+    saved_flags = {name: os.environ.pop(name, None) for name in ("REVIEW_CHUNK", "REVIEW_WHOLE")}
+    try:
+        assert review_chunks() and chunk_goes_to_review("g:m", "t:x", "w:y")
+        assert not chunk_goes_to_review(None, "t:x", "w:y")
+        assert not chunk_goes_to_review("g:m", "w:y", "w:y")  # made by the whole-video model
+        os.environ["REVIEW_WHOLE"] = "1"
+        assert chunk_goes_to_review("g:m", "w:y", "w:y")
+        for off in ("0", " off ", "false", "No"):
+            os.environ["REVIEW_CHUNK"] = off
+            assert not review_chunks() and not chunk_goes_to_review("g:m", "t:x", "w:y")
+        os.environ["REVIEW_CHUNK"] = "0"
+        assert not chunk_goes_to_review("g:m", "w:y", "w:y")  # REVIEW_WHOLE=1 does not bring it back
+        os.environ["REVIEW_CHUNK"] = "1"
+        assert review_chunks()
+        os.environ["REVIEW_CHUNK"] = "0"
+        saved_cache_file, saved_generate = CACHE_FILE, llm.generate
+        folder = tempfile.TemporaryDirectory()
+        try:
+            globals()["CACHE_FILE"] = Path(folder.name) / "translate_cache.json"
+            llm.generate = lambda prompt, **options: '[{"n": 2, "text": "ông ấy rất giàu."}]'
+            assert run_whole_file_review(video, {}, "g:m")[1]["translated_text"] == "ông ấy rất giàu."
+        finally:
+            globals()["CACHE_FILE"], llm.generate = saved_cache_file, saved_generate
+            folder.cleanup()
+    finally:
+        for name, value in saved_flags.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
+
+    # The whole-file review asks the whole_review role (WHOLE_REVIEW_LLM_*, else the review role's LLM).
+    roles = []
+    saved_cache_file, saved_generate = CACHE_FILE, llm.generate
+    folder = tempfile.TemporaryDirectory()
+    try:
+        globals()["CACHE_FILE"] = Path(folder.name) / "translate_cache.json"
+        llm.generate = lambda prompt, role=None, **options: roles.append(role) or "[]"
+        run_whole_file_review(video, {}, "g:big")
+        assert roles == ["whole_review"]
+    finally:
+        globals()["CACHE_FILE"], llm.generate = saved_cache_file, saved_generate
+        folder.cleanup()
+    gave_up = ReviewTracker(10)
+    gave_up.failed(quota=True)
+    assert whole_review_wanted("g:m", "g:m", ReviewTracker(10)) and whole_review_wanted("g:m", None, None)
+    assert not whole_review_wanted(None, "g:m", ReviewTracker(10))
+    assert not whole_review_wanted("g:m", "g:m", gave_up)  # the same LLM the chunk review gave up on
+    assert whole_review_wanted("g:big", "g:m", gave_up)    # its own LLM still runs
     saved_whole = {name: os.environ.pop(name, None) for name in ("TRANSLATE_WHOLE", "TRANSLATE_WHOLE_MODEL", "TRANSLATE_WHOLE_PROVIDER")}
     assert whole_settings() is None
     os.environ["TRANSLATE_WHOLE"] = "1"
@@ -1357,6 +1606,8 @@ def main():
         llm.settings(role="review")  # a missing key stops here, not after the first chunk
         pool = ThreadPoolExecutor(max_workers=review_workers())
         tracker = ReviewTracker(review_timeout())
+    # WHOLE_REVIEW_LLM_* when set, else the review role's LLM; describe() stops here on a missing key.
+    whole_reviewer = llm.describe(role="whole_review") if llm.role_configured("whole_review") else None
     whole = whole_settings()
     whole_name = f"{whole[0]}:{whole[1]}" if whole else None
     whole_done = {}
@@ -1364,7 +1615,11 @@ def main():
                      for index, chunk in enumerate(chunks)):
         all_text = " ".join(chunk_source_text(chunk) for chunk in chunks)
         whole_done = run_whole_translation(chunks, video_brief.context_block(info, brief, all_text), *whole)
-    print(f"\n[3/3] Translating with {current}" + (f", checking with {reviewer}..." if reviewer else "..."))
+    checking = "..."
+    if reviewer:
+        checking = (f", checking with {reviewer}..." if review_chunks()
+                    else f" (REVIEW_CHUNK=0: {reviewer} checks only the whole file at the end)...")
+    print(f"\n[3/3] Translating with {current}" + checking)
     reused = 0
     ready = {}      # chunk index -> its final translation (reviewed when a review model is set)
     pending = {}    # chunk index -> (future, draft, key, submitted at) of a review still running
@@ -1477,7 +1732,7 @@ def main():
             # The next draft is translated with the previous drafts as context, so it never waits for a review.
             context = (context + [(source["source_text"], item["text"]) for source, item in zip(chunk, translated)])[-CONTEXT_SEGMENTS:]
 
-            if not reviewer or (made_by == whole_name and not review_whole()):
+            if not chunk_goes_to_review(reviewer, made_by, whole_name):
                 ready[index] = translated
             else:
                 key = review_key(chunk, translated, reviewer, briefs[index])
@@ -1499,6 +1754,17 @@ def main():
 
     write_json_atomic(OUTPUT_FILE, final_segments)
     write_json_atomic(PARTIAL_FILE, {"complete": True, "segments": final_segments})
+
+    # Speech is reading the draft meanwhile; only translated_segments.json gets the changed lines.
+    if whole_review_wanted(whole_reviewer, reviewer, tracker):
+        all_text = chunk_source_text(final_segments)
+        reviewed = run_whole_file_review(final_segments, cache, whole_reviewer,
+                                         video_brief.context_block(info, brief, all_text))
+        if reviewed != final_segments:
+            final_segments = reviewed
+            write_json_atomic(OUTPUT_FILE, final_segments)
+    elif whole_reviewer:
+        print("\nWhole-file review skipped: the review was switched off in this run.", flush=True)
 
     if reused:
         print(f"\nKept {reused} chunks translated by an earlier model "

@@ -71,8 +71,11 @@ LOCAL_URLS = {
 LOCAL_TIMEOUT = 600
 LOCAL_ATTEMPTS = 3
 # Settings that one job can override: translate = pipeline.py, fit = shortening,
-# review = the optional second pass that checks the translation (off unless REVIEW_LLM_PROVIDER is set).
-ROLE_PREFIXES = {"translate": "TRANSLATE_", "fit": "FIT_", "review": "REVIEW_"}
+# review = the optional second pass that checks the translation (off unless REVIEW_LLM_PROVIDER is set),
+# whole_review = the one whole-file review after the translation (pipeline.py).
+ROLE_PREFIXES = {"translate": "TRANSLATE_", "fit": "FIT_", "review": "REVIEW_", "whole_review": "WHOLE_REVIEW_"}
+# A role here uses the other role's LLM (and reasoning) while its own {PREFIX}LLM_PROVIDER is empty.
+ROLE_PARENTS = {"whole_review": "review"}
 TEMPERATURE = 0.3
 MAX_ATTEMPTS = 6
 MAX_WAIT_SECONDS = 90  # a longer "try again in ..." is treated as an exhausted quota
@@ -141,13 +144,18 @@ def is_local(provider):
 def settings(provider=None, model=None, role=None):
     """Return (provider, model, api_key) from the arguments, then .env, then defaults.
 
-    `role` ("translate", "fit" or "review") first looks at TRANSLATE_LLM_* / FIT_LLM_* / REVIEW_LLM_*.
+    `role` ("translate", "fit", "review" or "whole_review") first looks at TRANSLATE_LLM_* / FIT_LLM_* /
+    REVIEW_LLM_* / WHOLE_REVIEW_LLM_*; whole_review uses the review role's LLM while WHOLE_REVIEW_LLM_PROVIDER is empty.
     A provider chosen without a model gets that provider's default model.
     Local providers need no key (api_key is LOCAL_LLM_API_KEY or "local").
     """
     prefix = ROLE_PREFIXES.get(role, "")
     if role is not None and role not in ROLE_PREFIXES:
         raise ValueError(f"Unknown LLM role {role!r}")
+    if role in ROLE_PARENTS and provider is None and not (os.getenv(f"{prefix}LLM_PROVIDER") or "").strip():
+        # WHOLE_REVIEW_LLM_MODEL alone picks another model of the review role's provider.
+        parent_provider, parent_model, _ = settings(role=ROLE_PARENTS[role])
+        return settings(parent_provider, model or os.getenv(f"{prefix}LLM_MODEL") or parent_model)
     explicit = provider is not None
     role_provider = os.getenv(f"{prefix}LLM_PROVIDER") if prefix else None
     if not explicit and role_provider:
@@ -174,14 +182,23 @@ def settings(provider=None, model=None, role=None):
 def role_configured(role):
     """True when .env names an LLM for `role` of its own (REVIEW_LLM_PROVIDER=...)."""
     prefix = ROLE_PREFIXES.get(role)
-    return bool(prefix and (os.getenv(f"{prefix}LLM_PROVIDER") or "").strip())
+    own = bool(prefix and (os.getenv(f"{prefix}LLM_PROVIDER") or "").strip())
+    return own or (role in ROLE_PARENTS and role_configured(ROLE_PARENTS[role]))
 
 
 def reasoning_setting(role):
-    """How hard the role's model may think ("low", "none"...), from {ROLE}_LLM_REASONING; None when unset."""
+    """How hard the role's model may think ("low", "none"...), from {ROLE}_LLM_REASONING; None when unset.
+
+    A role that uses its parent's LLM unchanged (no provider or model of its own) also uses its
+    parent's reasoning; with a model of its own it does not, as another model may not know the value.
+    """
     prefix = ROLE_PREFIXES.get(role)
     value = (os.getenv(f"{prefix}LLM_REASONING") or "").strip().lower() if prefix else ""
-    return value or None
+    if value or role not in ROLE_PARENTS:
+        return value or None
+    if (os.getenv(f"{prefix}LLM_PROVIDER") or "").strip() or (os.getenv(f"{prefix}LLM_MODEL") or "").strip():
+        return None
+    return reasoning_setting(ROLE_PARENTS[role])
 
 
 FALLBACK_ROLES = ("translate", "fit")
@@ -531,7 +548,7 @@ _switch_lock = threading.Lock()
 def generate(prompt, model=None, provider=None, role=None, post=httpx.post, sleep=time.sleep, max_tokens=None, timeout=None, attempts=None):
     """Send one prompt and return the answer text (reasoning blocks removed).
 
-    `role` ("translate", "fit" or "review") picks that job's settings, see settings().
+    `role` ("translate", "fit", "review" or "whole_review") picks that job's settings, see settings().
     `max_tokens` overrides LLM_MAX_TOKENS for this one request, `timeout` (seconds to wait for the answer)
     and `attempts` (tries before giving up) override the defaults (Gemini only; a whole-video answer is long).
     {ROLE}_LLM_REASONING (e.g. REVIEW_LLM_REASONING=low) is sent to Groq and Gemini as reasoning_effort.
@@ -724,8 +741,28 @@ def _check_roles_and_local():
     post = _scripted_post(_FakeResponse(200, "ok"))
     generate("hi", role="translate", post=post, sleep=sleeps.append)
     assert "reasoning_effort" not in post.calls[0]["json"]
+
+    # whole_review follows the review role until WHOLE_REVIEW_LLM_* names its own LLM.
+    assert role_configured("whole_review") and describe(role="whole_review") == "groq:review-model"
+    assert reasoning_setting("whole_review") == "low"  # the same model: the same reasoning
+    os.environ["WHOLE_REVIEW_LLM_MODEL"] = "big-model"  # model only: the review role's provider
+    assert describe(role="whole_review") == "groq:big-model" and reasoning_setting("whole_review") is None
+    os.environ["WHOLE_REVIEW_LLM_PROVIDER"], os.environ["WHOLE_REVIEW_LLM_REASONING"] = "gemini", "high"
+    os.environ["GEMINI_API_KEY"] = "test-gemini-key"
+    assert describe(role="whole_review") == "gemini:big-model" and reasoning_setting("whole_review") == "high"
+    assert describe(role="review") == "groq:review-model" and reasoning_setting("review") == "low"  # unchanged
+    os.environ.pop("WHOLE_REVIEW_LLM_MODEL")
+    assert describe(role="whole_review") == f"gemini:{DEFAULT_MODELS['gemini']}"
+    post = _scripted_post(_FakeResponse(200, "ok"))
+    os.environ["WHOLE_REVIEW_LLM_PROVIDER"], os.environ["WHOLE_REVIEW_LLM_MODEL"] = "groq", "big-model"
+    generate("hi", role="whole_review", post=post, sleep=sleeps.append)
+    assert post.calls[0]["json"]["model"] == "big-model" and post.calls[0]["json"]["reasoning_effort"] == "high"
     for name in ("REVIEW_LLM_PROVIDER", "REVIEW_LLM_MODEL", "REVIEW_LLM_REASONING"):
         os.environ.pop(name)
+    assert role_configured("whole_review") and not role_configured("review")  # its own LLM: on without review
+    for name in ("WHOLE_REVIEW_LLM_PROVIDER", "WHOLE_REVIEW_LLM_MODEL", "WHOLE_REVIEW_LLM_REASONING", "GEMINI_API_KEY"):
+        os.environ.pop(name)
+    assert not role_configured("whole_review")
 
     # Local: no key, Qwen3 told not to think, right URL, no quota logic.
     os.environ.pop("GROQ_API_KEY")
@@ -925,7 +962,8 @@ def run_local_checks():
              "TRANSLATE_LLM_PROVIDER", "TRANSLATE_LLM_MODEL", "FIT_LLM_PROVIDER", "FIT_LLM_MODEL",
              "FIT_FALLBACK_PROVIDER", "FIT_FALLBACK_MODEL", "TRANSLATE_FALLBACK_PROVIDER", "TRANSLATE_FALLBACK_MODEL",
              "LOCAL_LLM_URL", "LOCAL_LLM_TIMEOUT", "LOCAL_LLM_THINK", "LOCAL_LLM_API_KEY",
-             "GEMINI_API_KEY", "GEMINI_RPM", "REVIEW_LLM_PROVIDER", "REVIEW_LLM_MODEL", "REVIEW_LLM_REASONING")
+             "GEMINI_API_KEY", "GEMINI_RPM", "REVIEW_LLM_PROVIDER", "REVIEW_LLM_MODEL", "REVIEW_LLM_REASONING",
+             "WHOLE_REVIEW_LLM_PROVIDER", "WHOLE_REVIEW_LLM_MODEL", "WHOLE_REVIEW_LLM_REASONING")
     saved = {name: os.environ.get(name) for name in names}
     for name in names:
         os.environ.pop(name, None)

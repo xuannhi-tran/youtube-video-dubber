@@ -6,6 +6,7 @@
 Each module runs in its own process, so one module's settings or stubs never
 leak into another. Exit code 1 if any check fails.
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,12 +20,13 @@ def modules():
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # a Windows console is often cp1252
     names = sys.argv[1:] or modules()
     failed = []
     for name in names:
         result = subprocess.run(
             [sys.executable, "-c", f"import {name}; {name}.run_local_checks()"],
-            cwd=HERE, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=HERE, env={**os.environ, "PYTHONUTF8": "1"}, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         print(f"{'ok  ' if result.returncode == 0 else 'FAIL'} {name}", flush=True)
         if result.returncode != 0:
